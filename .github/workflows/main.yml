@@ -1,32 +1,130 @@
+
 name: Fairy
 
 on:
   schedule:
-    - cron: '0 0 * * *' # Runs at midnight every day
-  workflow_dispatch: # Allows manual trigger of the workflow
+    - cron: '35 23 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fairy-daily
+  cancel-in-progress: false
 
 jobs:
   commit:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
-      - uses: actions/checkout@v3
-
-      - name: Random commits generator
+      - name: Check GitHub contributions
+        id: activity
+        env:
+          GH_TOKEN: ${{ secrets.FAIRY_TOKEN }}
+          EXPECTED_USER: ${{ github.repository_owner }}
         run: |
-          # Set up git config
-          git config --global user.name "${GITHUB_ACTOR}"
-          git config --global user.email "${{ secrets.USER_EMAIL }}"
-          
-          # Generate a random number of commits for the day (e.g., between 5 and 20)
-          RANDOM_COMMITS=$((RANDOM % 16 + 5)) # Minimum 5 commits, maximum 20
-          echo "Number of commits today: $RANDOM_COMMITS"
+          set -euo pipefail
 
-          # Create all commits in a loop
+          TODAY=$(date -u +%F)
+          echo "Checking contributions for $TODAY"
+
+          # Avoid running on the wrong day after a schedule delay
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]] &&
+             [[ "$(date -u +%H)" != "23" ]]; then
+            echo "Scheduled run delayed. Skipping."
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RESPONSE=$(gh api graphql -f query='
+            query {
+              viewer {
+                login
+                contributionsCollection {
+                  contributionCalendar {
+                    weeks {
+                      contributionDays {
+                        date
+                        contributionCount
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ')
+
+          USERNAME=$(echo "$RESPONSE" | jq -er '.data.viewer.login')
+
+          if [[ "${USERNAME,,}" != "${EXPECTED_USER,,}" ]]; then
+            echo "Token belongs to an unexpected account."
+            exit 1
+          fi
+
+          COUNT=$(echo "$RESPONSE" | jq -er --arg day "$TODAY" '
+            [.data.viewer.contributionsCollection
+            .contributionCalendar.weeks[]
+            .contributionDays[]
+            | select(.date == $day)
+            | .contributionCount]
+            | if length == 1 and (.[0] | type == "number")
+              then .[0]
+              else error("Contribution data unavailable")
+              end
+          ')
+
+          echo "Contributions today: $COUNT"
+
+          if [[ "$COUNT" -eq 0 ]]; then
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+            echo "date=$TODAY" >> "$GITHUB_OUTPUT"
+          else
+            echo "Activity already exists. Skipping Fairy."
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.activity.outputs.generate == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Generate fallback commits
+        if: steps.activity.outputs.generate == 'true'
+        env:
+          USER_EMAIL: ${{ secrets.USER_EMAIL }}
+          USERNAME: ${{ github.repository_owner }}
+          TODAY: ${{ steps.activity.outputs.date }}
+        run: |
+          set -euo pipefail
+
+          # Prevent duplicate commits on repeated runs
+          EXISTING=$(git log -1 --format=%s --fixed-strings \
+            --grep="Fairy: automated contribution ($TODAY)")
+
+          if [[ -n "$EXISTING" ]]; then
+            echo "Fairy already ran today. Skipping."
+            exit 0
+          fi
+
+          if [[ "$(date -u +%F)" != "$TODAY" ]]; then
+            echo "Date changed during execution. Skipping."
+            exit 0
+          fi
+
+          git config user.name "$USERNAME"
+          git config user.email "$USER_EMAIL"
+
+          RANDOM_COMMITS=$((RANDOM % 2 + 1))
+
+          echo "No recorded activity. Generating $RANDOM_COMMITS commits."
+
           for ((i=1; i<=RANDOM_COMMITS; i++)); do
-            # Create a unique empty commit with a timestamp
-            git commit --allow-empty -m "Automated commit #$i: $(date +'%Y-%m-%d %H:%M:%S')"
+            git commit --allow-empty \
+              -m "Fairy: automated contribution ($TODAY) #$i"
           done
 
-          # Push all commits
-          git push origin master
+          git push origin HEAD
